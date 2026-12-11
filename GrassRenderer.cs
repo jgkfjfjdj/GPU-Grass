@@ -201,8 +201,9 @@ namespace zCubed.Flora
         [System.NonSerialized]
         protected GameObject encodeGO;
 
-        [System.NonSerialized]
-        protected Camera encodeCamera;
+        // [QuestSurvival URP port] The encoder no longer uses a Camera: URP/SRP never executes
+        // CameraEvent command buffers, so the encode pass is executed manually with explicit
+        // orthographic matrices (see BuildEncodeMatrices / ExecuteEncode).
 
         [System.NonSerialized]
         protected RenderTexture encodeGrassMap;
@@ -407,15 +408,7 @@ namespace zCubed.Flora
 
                 encodeGO.transform.eulerAngles = Vector3.right * 90;
 
-                encodeCamera = encodeGO.AddComponent<Camera>();
-                encodeCamera.orthographic = true;
-                encodeCamera.orthographicSize = config.CullDistance;
-                encodeCamera.nearClipPlane = cellEncoderNearPlane;
-                encodeCamera.farClipPlane = cellEncoderFarPlane;
-                encodeCamera.targetTexture = encodeGrassMap;
-                encodeCamera.clearFlags = CameraClearFlags.Nothing;
-                encodeCamera.cullingMask = 0;
-                encodeCamera.useOcclusionCulling = false;
+
             }
 
             if (grassIndirectArgs == null)
@@ -472,7 +465,7 @@ namespace zCubed.Flora
                     DestroyImmediate(encodeGO);
 
                 encodeGO = null;
-                encodeCamera = null;
+
             }
 
             if (grassIndirectArgs != null)
@@ -514,18 +507,22 @@ namespace zCubed.Flora
                 grassIndirectArgs.SetData(indirectArgs);
         }
 
+        // [QuestSurvival URP port] Orthographic top-down "camera" matrices for the encoder.
+        // Same framing the original encode Camera had: positioned at encodeGO, looking straight
+        // down (+Z world = up on the map), half-size = cull distance.
+        protected void BuildEncodeMatrices(out Matrix4x4 view, out Matrix4x4 proj)
+        {
+            float size = config.CullDistance;
+            Matrix4x4 cameraToWorld = Matrix4x4.TRS(encodeGO.transform.position, encodeGO.transform.rotation, Vector3.one);
+            // Unity view space looks down -Z, hence the Z flip (identical to Camera.worldToCameraMatrix).
+            view = Matrix4x4.Scale(new Vector3(1, 1, -1)) * cameraToWorld.inverse;
+            proj = Matrix4x4.Ortho(-size, size, -size, size, cellEncoderNearPlane, cellEncoderFarPlane);
+        }
+
         public void UpdateCamera(bool forceRender = false, bool record = true)
         {
-            encodeCamera.stereoTargetEye = StereoTargetEyeMask.None;
-            encodeCamera.orthographic = true;
-            encodeCamera.orthographicSize = config.CullDistance;
-            encodeCamera.nearClipPlane = cellEncoderNearPlane;
-            encodeCamera.farClipPlane = cellEncoderFarPlane;
-
             if (record)
             {
-                encodeCamera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, gpuDataCmdBuffer);
-
                 gpuDataCmdBuffer.Clear();
 
                 RenderTargetIdentifier[] mrtColors = new RenderTargetIdentifier[]
@@ -538,26 +535,25 @@ namespace zCubed.Flora
                 RenderTargetIdentifier mrtDepth = obstacleMap.depthBuffer;
 
                 gpuDataCmdBuffer.SetRenderTarget(mrtColors, mrtDepth);
+
+                // SetViewProjectionMatrices takes GL-convention matrices and applies the platform
+                // conversion (reversed Z, render-to-texture flip) itself, as URP's shadow passes rely on.
+                BuildEncodeMatrices(out Matrix4x4 view, out Matrix4x4 proj);
+                gpuDataCmdBuffer.SetViewProjectionMatrices(view, proj);
+
                 gpuDataCmdBuffer.ClearRenderTarget(RTClearFlags.Color | RTClearFlags.Depth, new Color(0, 0, 0, 1), 0, 0);
 
                 foreach (GrassObstacle obstacle in Obstacles)
                 {
-                    if (obstacle == null)
+                    if (obstacle == null || obstacle.displaceTexture == null)
                         continue;
 
-                    if (obstacle.displaceTexture == null)
-                        continue;
-
-                    Matrix4x4 mat = obstacle.GetTRS();
-                    gpuDataCmdBuffer.DrawMesh(QuadMesh, mat, obstacle.obstacleMaterial, 0, 0);
+                    gpuDataCmdBuffer.DrawMesh(QuadMesh, obstacle.GetTRS(), obstacle.obstacleMaterial, 0, 0);
                 }
 
                 foreach (GrassSurface surface in Surfaces)
                 {
-                    if (surface == null)
-                        continue;
-
-                    if (surface.surfaceRenderer == null || surface.encodeMaterial == null)
+                    if (surface == null || surface.surfaceRenderer == null || surface.encodeMaterial == null)
                         continue;
 
                     int pass = surface.materialIndex >= 0 ? 0 : 1;
@@ -575,24 +571,25 @@ namespace zCubed.Flora
 
                 foreach (GrassSurface surface in Surfaces)
                 {
-                    if (surface == null)
-                        continue;
-
-                    if (surface.surfaceRenderer == null || surface.encodeMaterial == null)
+                    if (surface == null || surface.surfaceRenderer == null || surface.encodeMaterial == null)
                         continue;
 
                     if (surface.materialIndex < 0)
                         continue;
 
-                    int pass = 2;
-                    gpuDataCmdBuffer.DrawRenderer(surface.surfaceRenderer, surface.encodeMaterial, 0, pass);
+                    gpuDataCmdBuffer.DrawRenderer(surface.surfaceRenderer, surface.encodeMaterial, 0, 2);
                 }
-
-                encodeCamera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, gpuDataCmdBuffer);
             }
 
             if (forceRender)
-                encodeCamera.Render();
+                ExecuteEncode();
+        }
+
+        // [QuestSurvival URP port] Runs the recorded encode pass immediately (render-pipeline independent).
+        public void ExecuteEncode()
+        {
+            if (gpuDataCmdBuffer != null)
+                Graphics.ExecuteCommandBuffer(gpuDataCmdBuffer);
         }
 
         public void PlaceGrass(bool initialPlace, bool canRender = true)
@@ -617,7 +614,7 @@ namespace zCubed.Flora
 
             // Ensure we have an image
             if (initialPlace && canRender)
-                encodeCamera.Render();
+                ExecuteEncode();
 
             Vector4 cullRefPack = cullTransform.TransformPoint(cullEncoderOffset);
             cullRefPack.w = config.CullDistance;
@@ -638,7 +635,8 @@ namespace zCubed.Flora
             grassPerfInfo.z = lagCompMin;
             grassPerfInfo.w = lagCompMax;
 
-            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D11)
+            // [QuestSurvival URP port] was "== Direct3D11" only; Vulkan (Quest) and Metal also use reversed Z.
+            if (SystemInfo.usesReversedZBuffer)
                 placerCS.EnableKeyword("UNITY_REVERSED_Z");
             else
                 placerCS.DisableKeyword("UNITY_REVERSED_Z");
@@ -798,6 +796,7 @@ namespace zCubed.Flora
             }
 
             UpdateCamera(false, true);
+            ExecuteEncode(); // [QuestSurvival URP port] encode this frame, before placement reads it
 
             if (indirectArgs[1] != config.GrassCount)
                 UpdateIndirectArgs();
@@ -909,7 +908,7 @@ namespace zCubed.Flora
                 cullOrigin += new Vector3(offset.x, 0, offset.z);
             }
 
-            Vector3 size = new Vector3(encodeCamera.orthographicSize, 0, encodeCamera.orthographicSize) * 2;
+            Vector3 size = new Vector3(config.CullDistance, 0, config.CullDistance) * 2;
             size.y = cellEncoderFarPlane - cellEncoderNearPlane;
 
             Gizmos.color = Color.cyan;
